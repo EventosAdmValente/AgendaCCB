@@ -3826,9 +3826,8 @@
                     window.updateFormButtons();
                 }
 
-                if (state.autoVoiceResponse && window.speakVoiceResponse && updatedFields.length > 0) {
-                    const msg = targetField === 'all' ? 'Dados preenchidos no formulário.' : 'Campo atualizado.';
-                    window.speakVoiceResponse(msg);
+                if (state.autoVoiceResponse && window.speakVoiceResponse && updatedFields.length > 0 && targetField === 'all') {
+                    window.speakVoiceResponse('Dados preenchidos no formulário.');
                 }
             },
             updateFormButtons: () => {
