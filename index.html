@@ -6904,10 +6904,12 @@
 
                 // ========== MOTOR 1: Gemini Live API com Streaming de Áudio em Tempo Real ==========
                 if (useAI && navigator.onLine) {
-                    const chunks = window._splitSpeechChunks(speechText, 500);
+                    const chunks = window._splitSpeechChunks(speechText, 220);
                     let startedUI = false;
                     let audioCtx = null;
                     let nextStartTime = 0;
+                    let fallbackTriggered = false;
+                    let pendingFallbackText = null;
 
                     try {
                         const selectedVoice = localStorage.getItem('ttsVoice') || 'Puck';
@@ -6948,6 +6950,9 @@
                         const playChunk = async (base64) => {
                             try {
                                 if (window.__current_speech_id !== speechId) return;
+                                if (audioCtx.state === 'suspended') {
+                                    await audioCtx.resume();
+                                }
 
                                 // Decodifica base64 para Uint8Array
                                 const binary = atob(base64);
@@ -6978,9 +6983,15 @@
                                     if (window.__audio_stream_sources) {
                                         const idx = window.__audio_stream_sources.indexOf(source);
                                         if (idx > -1) window.__audio_stream_sources.splice(idx, 1);
-                                        // Finaliza a UI apenas quando todos os segmentos e chunks acabarem
-                                        if (window.__audio_stream_sources.length === 0 && window.__audio_stream_finished && window.__current_speech_id === speechId) {
-                                            onSpeechDone();
+                                        if (window.__audio_stream_sources.length === 0 && window.__current_speech_id === speechId) {
+                                            if (pendingFallbackText && !fallbackTriggered) {
+                                                fallbackTriggered = true;
+                                                const rem = pendingFallbackText;
+                                                pendingFallbackText = null;
+                                                window._speakFallback(rem, onSpeechStart, onSpeechDone);
+                                            } else if (window.__audio_stream_finished) {
+                                                onSpeechDone();
+                                            }
                                         }
                                     }
                                 };
@@ -6989,32 +7000,54 @@
                             }
                         };
 
+                        const fetchSegmentWithRetry = async (textPart, retries = 1) => {
+                            for (let attempt = 0; attempt <= retries; attempt++) {
+                                if (window.__current_speech_id !== speechId) return null;
+                                const controller = new AbortController();
+                                window.__audio_stream_abort_controller = controller;
+                                try {
+                                    const response = await fetch(
+                                        "https://gcsvapoqpbrrqubxawkd.supabase.co/functions/v1/tts-proxy",
+                                        {
+                                            method: 'POST',
+                                            headers: {
+                                                'Content-Type': 'application/json',
+                                                'apikey': anonKey,
+                                                'Authorization': `Bearer ${anonKey}`
+                                            },
+                                            body: JSON.stringify({ text: textPart, voice: selectedVoice }),
+                                            signal: controller.signal
+                                        }
+                                    );
+                                    if (!response.ok) {
+                                        const errText = await response.text();
+                                        throw new Error(`Proxy de voz retornou ${response.status}: ${errText}`);
+                                    }
+                                    return response;
+                                } catch (err) {
+                                    if (err.name === 'AbortError') throw err;
+                                    if (attempt < retries) {
+                                        await new Promise(r => setTimeout(r, 400));
+                                        continue;
+                                    }
+                                    throw err;
+                                }
+                            }
+                            return null;
+                        };
+
                         for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
                             if (window.__current_speech_id !== speechId) return;
 
-                            const controller = new AbortController();
-                            window.__audio_stream_abort_controller = controller;
-
-                            const response = await fetch(
-                                "https://gcsvapoqpbrrqubxawkd.supabase.co/functions/v1/tts-proxy",
-                                {
-                                    method: 'POST',
-                                    headers: {
-                                        'Content-Type': 'application/json',
-                                        'apikey': anonKey,
-                                        'Authorization': `Bearer ${anonKey}`
-                                    },
-                                    body: JSON.stringify({ text: chunks[chunkIdx], voice: selectedVoice }),
-                                    signal: controller.signal
-                                }
-                            );
-
-                            if (!response.ok) {
-                                const errText = await response.text();
-                                const err = new Error(`Proxy de voz retornou ${response.status}: ${errText}`);
-                                err.chunkIndex = chunkIdx;
-                                throw err;
+                            let response;
+                            try {
+                                response = await fetchSegmentWithRetry(chunks[chunkIdx], 1);
+                            } catch (segErr) {
+                                if (segErr.name === 'AbortError') throw segErr;
+                                segErr.chunkIndex = chunkIdx;
+                                throw segErr;
                             }
+                            if (!response || window.__current_speech_id !== speechId) return;
 
                             if (!startedUI) {
                                 startedUI = true;
@@ -7072,14 +7105,10 @@
                         }
 
                         if (window.__current_speech_id === speechId) {
-                            const delayMs = (audioCtx && failedIdx > 0) ? Math.max(0, (nextStartTime - audioCtx.currentTime) * 1000) : 0;
-                            if (delayMs > 0) {
-                                setTimeout(() => {
-                                    if (window.__current_speech_id === speechId) {
-                                        window._speakFallback(remainingText, onSpeechStart, onSpeechDone);
-                                    }
-                                }, delayMs);
-                            } else {
+                            if (window.__audio_stream_sources && window.__audio_stream_sources.length > 0) {
+                                pendingFallbackText = remainingText;
+                            } else if (!fallbackTriggered) {
+                                fallbackTriggered = true;
                                 window._speakFallback(remainingText, onSpeechStart, onSpeechDone);
                             }
                         }
@@ -7190,7 +7219,7 @@
 
                 const doSpeak = () => {
                     if (window.__current_speech_id !== speechId) return;
-                    const chunks = window._splitSpeechChunks(text, 180);
+                    const chunks = window._splitSpeechChunks(text, 140);
                     if (chunks.length === 0) {
                         if (onEnd) onEnd();
                         return;
@@ -7201,24 +7230,15 @@
                     window.__voice_speaking_text = text;
                     let started = false;
 
-                    // Contorna o bug do Chrome/WebView que trava o speechSynthesis após ~15s contínuos
-                    window.__voice_keepalive_timer = setInterval(() => {
-                        if (window.__current_speech_id !== speechId || !window.speechSynthesis) {
-                            clearInterval(window.__voice_keepalive_timer);
-                            window.__voice_keepalive_timer = null;
-                            return;
-                        }
-                        if (window.speechSynthesis.speaking && !window.speechSynthesis.paused) {
-                            window.speechSynthesis.pause();
-                            window.speechSynthesis.resume();
-                        }
-                    }, 10000);
-
-                    const finishAll = () => {
+                    const clearWatchdog = () => {
                         if (window.__voice_keepalive_timer) {
                             clearInterval(window.__voice_keepalive_timer);
                             window.__voice_keepalive_timer = null;
                         }
+                    };
+
+                    const finishAll = () => {
+                        clearWatchdog();
                         window.__current_utterance = null;
                         if (window.__current_speech_id === speechId && onEnd) {
                             onEnd();
@@ -7226,13 +7246,8 @@
                     };
 
                     const speakNext = (idx) => {
-                        if (window.__current_speech_id !== speechId) {
-                            if (window.__voice_keepalive_timer) {
-                                clearInterval(window.__voice_keepalive_timer);
-                                window.__voice_keepalive_timer = null;
-                            }
-                            return;
-                        }
+                        clearWatchdog();
+                        if (window.__current_speech_id !== speechId) return;
                         if (idx >= chunks.length) {
                             finishAll();
                             return;
@@ -7247,21 +7262,48 @@
                         // Mantém referência global para evitar coleta de lixo prematura no Chrome
                         window.__current_utterance = utterance;
 
+                        let advanced = false;
+                        let chunkStarted = false;
+                        const queuedAt = Date.now();
+
+                        const advance = () => {
+                            if (advanced) return;
+                            advanced = true;
+                            clearWatchdog();
+                            if (window.__current_speech_id !== speechId) return;
+                            speakNext(idx + 1);
+                        };
+
                         utterance.onstart = () => {
+                            chunkStarted = true;
                             if (!started && window.__current_speech_id === speechId) {
                                 started = true;
                                 if (onStart) onStart();
                             }
                         };
-                        utterance.onend = () => {
-                            if (window.__current_speech_id !== speechId) return;
-                            speakNext(idx + 1);
-                        };
+                        utterance.onend = advance;
                         utterance.onerror = (ev) => {
-                            if (window.__current_speech_id !== speechId || ev.error === 'canceled' || ev.error === 'interrupted') return;
+                            if (window.__current_speech_id !== speechId || ev.error === 'canceled' || ev.error === 'interrupted') {
+                                clearWatchdog();
+                                return;
+                            }
                             console.warn('[TTS Fallback] Erro no chunk, avançando:', ev.error);
-                            speakNext(idx + 1);
+                            advance();
                         };
+
+                        // Watchdog sem pause/resume: apenas detecta se o navegador silenciou o onend
+                        window.__voice_keepalive_timer = setInterval(() => {
+                            if (window.__current_speech_id !== speechId || !window.speechSynthesis) {
+                                clearWatchdog();
+                                return;
+                            }
+                            const elapsed = Date.now() - queuedAt;
+                            if (!window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
+                                if ((chunkStarted && elapsed > 400) || elapsed > 4000) {
+                                    advance();
+                                }
+                            }
+                        }, 500);
 
                         window.speechSynthesis.speak(utterance);
                     };
