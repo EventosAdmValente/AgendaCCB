@@ -6904,12 +6904,15 @@
 
                 // ========== MOTOR 1: Gemini Live API com Streaming de Áudio em Tempo Real ==========
                 if (useAI && navigator.onLine) {
+                    const chunks = window._splitSpeechChunks(speechText, 500);
+                    let startedUI = false;
+                    let audioCtx = null;
+                    let nextStartTime = 0;
+
                     try {
                         const selectedVoice = localStorage.getItem('ttsVoice') || 'Puck';
-                        console.log(`[TTS Stream] Chamando Gemini Live API (${selectedVoice})...`);
-
-                        const controller = new AbortController();
-                        window.__audio_stream_abort_controller = controller;
+                        const anonKey = supabaseClient.supabaseKey;
+                        console.log(`[TTS Stream] Chamando Gemini Live API (${selectedVoice}) em ${chunks.length} parte(s)...`);
 
                         // Mock de áudio para suportar chamadas externas de pausa do modal
                         const audioMock = {
@@ -6930,44 +6933,17 @@
                         };
                         window.__voice_audio_element = audioMock;
 
-                        const anonKey = supabaseClient.supabaseKey;
-                        const response = await fetch(
-                            "https://gcsvapoqpbrrqubxawkd.supabase.co/functions/v1/tts-proxy",
-                            {
-                                method: 'POST',
-                                headers: {
-                                    'Content-Type': 'application/json',
-                                    'apikey': anonKey,
-                                    'Authorization': `Bearer ${anonKey}`
-                                },
-                                body: JSON.stringify({ text: speechText, voice: selectedVoice }),
-                                signal: controller.signal
-                            }
-                        );
-
-                        if (!response.ok) {
-                            const errText = await response.text();
-                            throw new Error(`Proxy de voz retornou ${response.status}: ${errText}`);
-                        }
-
-                        // Inicializar o AudioContext se necessário
                         if (!window.__audio_stream_context || window.__audio_stream_context.state === 'closed') {
                             window.__audio_stream_context = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
                         }
-                        const ctx = window.__audio_stream_context;
-                        if (ctx.state === 'suspended') {
-                            await ctx.resume();
+                        audioCtx = window.__audio_stream_context;
+                        if (audioCtx.state === 'suspended') {
+                            await audioCtx.resume();
                         }
 
-                        let nextStartTime = ctx.currentTime;
+                        nextStartTime = audioCtx.currentTime;
                         window.__audio_stream_sources = [];
                         window.__audio_stream_finished = false;
-
-                        onSpeechStart();
-
-                        const reader = response.body.getReader();
-                        const decoder = new TextDecoder();
-                        let buffer = "";
 
                         const playChunk = async (base64) => {
                             try {
@@ -6982,18 +6958,18 @@
                                 // Decodifica PCM L16 (16bit) para Float32 no AudioBuffer
                                 const dataInt16 = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 2);
                                 const frameCount = dataInt16.length;
-                                const audioBuffer = ctx.createBuffer(1, frameCount, 24000);
+                                const audioBuffer = audioCtx.createBuffer(1, frameCount, 24000);
                                 const channelData = audioBuffer.getChannelData(0);
                                 for (let i = 0; i < frameCount; i++) {
                                     channelData[i] = dataInt16[i] / 32768.0;
                                 }
 
                                 const duration = audioBuffer.duration;
-                                const source = ctx.createBufferSource();
+                                const source = audioCtx.createBufferSource();
                                 source.buffer = audioBuffer;
-                                source.connect(ctx.destination);
+                                source.connect(audioCtx.destination);
 
-                                nextStartTime = Math.max(nextStartTime, ctx.currentTime);
+                                nextStartTime = Math.max(nextStartTime, audioCtx.currentTime);
                                 source.start(nextStartTime);
                                 nextStartTime += duration;
 
@@ -7002,8 +6978,8 @@
                                     if (window.__audio_stream_sources) {
                                         const idx = window.__audio_stream_sources.indexOf(source);
                                         if (idx > -1) window.__audio_stream_sources.splice(idx, 1);
-                                        // Finaliza a UI quando o último chunk de áudio da fila acabar
-                                        if (window.__audio_stream_sources.length === 0 && window.__audio_stream_finished) {
+                                        // Finaliza a UI apenas quando todos os segmentos e chunks acabarem
+                                        if (window.__audio_stream_sources.length === 0 && window.__audio_stream_finished && window.__current_speech_id === speechId) {
                                             onSpeechDone();
                                         }
                                     }
@@ -7013,26 +6989,64 @@
                             }
                         };
 
-                        while (true) {
-                            const { value, done } = await reader.read();
-                            if (done) break;
-                            if (window.__current_speech_id !== speechId) break;
+                        for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
+                            if (window.__current_speech_id !== speechId) return;
 
-                            buffer += decoder.decode(value, { stream: true });
-                            const lines = buffer.split("\n");
-                            buffer = lines.pop(); // Mantém a linha incompleta
+                            const controller = new AbortController();
+                            window.__audio_stream_abort_controller = controller;
 
-                            for (const line of lines) {
-                                if (line.trim()) {
-                                    await playChunk(line.trim());
+                            const response = await fetch(
+                                "https://gcsvapoqpbrrqubxawkd.supabase.co/functions/v1/tts-proxy",
+                                {
+                                    method: 'POST',
+                                    headers: {
+                                        'Content-Type': 'application/json',
+                                        'apikey': anonKey,
+                                        'Authorization': `Bearer ${anonKey}`
+                                    },
+                                    body: JSON.stringify({ text: chunks[chunkIdx], voice: selectedVoice }),
+                                    signal: controller.signal
                                 }
+                            );
+
+                            if (!response.ok) {
+                                const errText = await response.text();
+                                const err = new Error(`Proxy de voz retornou ${response.status}: ${errText}`);
+                                err.chunkIndex = chunkIdx;
+                                throw err;
+                            }
+
+                            if (!startedUI) {
+                                startedUI = true;
+                                onSpeechStart();
+                            }
+
+                            const reader = response.body.getReader();
+                            const decoder = new TextDecoder();
+                            let buffer = "";
+
+                            while (true) {
+                                const { value, done } = await reader.read();
+                                if (done) break;
+                                if (window.__current_speech_id !== speechId) break;
+
+                                buffer += decoder.decode(value, { stream: true });
+                                const lines = buffer.split("\n");
+                                buffer = lines.pop();
+
+                                for (const line of lines) {
+                                    if (line.trim()) {
+                                        await playChunk(line.trim());
+                                    }
+                                }
+                            }
+
+                            if (buffer.trim() && window.__current_speech_id === speechId) {
+                                await playChunk(buffer.trim());
                             }
                         }
 
-                        // Processar resto do buffer se houver
-                        if (buffer.trim() && window.__current_speech_id === speechId) {
-                            await playChunk(buffer.trim());
-                        }
+                        if (window.__current_speech_id !== speechId) return;
 
                         window.__audio_stream_finished = true;
 
@@ -7048,6 +7062,9 @@
                         }
                         console.warn('[TTS Stream] Falha na transmissão de voz do Gemini, usando fallback:', e);
 
+                        const failedIdx = typeof e.chunkIndex === 'number' ? e.chunkIndex : 0;
+                        const remainingText = failedIdx > 0 ? chunks.slice(failedIdx).join(' ') : speechText;
+
                         const statusEl = document.getElementById('voice-status');
                         if (statusEl) {
                             statusEl.innerText = "Voz do Navegador (AI Indisponível)";
@@ -7055,7 +7072,16 @@
                         }
 
                         if (window.__current_speech_id === speechId) {
-                            window._speakFallback(speechText, onSpeechStart, onSpeechDone);
+                            const delayMs = (audioCtx && failedIdx > 0) ? Math.max(0, (nextStartTime - audioCtx.currentTime) * 1000) : 0;
+                            if (delayMs > 0) {
+                                setTimeout(() => {
+                                    if (window.__current_speech_id === speechId) {
+                                        window._speakFallback(remainingText, onSpeechStart, onSpeechDone);
+                                    }
+                                }, delayMs);
+                            } else {
+                                window._speakFallback(remainingText, onSpeechStart, onSpeechDone);
+                            }
                         }
                         return;
                     }
@@ -7066,6 +7092,65 @@
                     window._speakFallback(speechText, onSpeechStart, onSpeechDone);
                 }
             },
+            _splitSpeechChunks: (text, maxLen = 180) => {
+                if (!text) return [];
+                const clean = String(text).replace(/\r\n/g, '\n').trim();
+                if (!clean) return [];
+                if (clean.length <= maxLen) return [clean];
+
+                const chunks = [];
+                const paragraphs = clean.split(/\n+/).map(p => p.trim()).filter(Boolean);
+
+                const pushPart = (part) => {
+                    if (part.length <= maxLen) {
+                        chunks.push(part);
+                        return;
+                    }
+                    // Divide sentenças longas por pontuação secundária ou espaços
+                    let rest = part;
+                    while (rest.length > maxLen) {
+                        let cut = -1;
+                        for (const sep of ['; ', ', ', ': ', ' ']) {
+                            const idx = rest.lastIndexOf(sep, maxLen);
+                            if (idx > Math.floor(maxLen * 0.35)) {
+                                cut = idx + sep.length;
+                                break;
+                            }
+                        }
+                        if (cut === -1) cut = maxLen;
+                        chunks.push(rest.slice(0, cut).trim());
+                        rest = rest.slice(cut).trim();
+                    }
+                    if (rest) chunks.push(rest);
+                };
+
+                for (const para of paragraphs) {
+                    const sentences = para.split(/(?<=[.!?])\s+/).map(s => s.trim()).filter(Boolean);
+                    let current = "";
+                    for (const sentence of sentences) {
+                        if (!current) {
+                            if (sentence.length > maxLen) {
+                                pushPart(sentence);
+                            } else {
+                                current = sentence;
+                            }
+                        } else if (current.length + 1 + sentence.length <= maxLen) {
+                            current += " " + sentence;
+                        } else {
+                            chunks.push(current);
+                            if (sentence.length > maxLen) {
+                                pushPart(sentence);
+                                current = "";
+                            } else {
+                                current = sentence;
+                            }
+                        }
+                    }
+                    if (current) chunks.push(current);
+                }
+
+                return chunks.filter(Boolean);
+            },
             _speakFallback: (text, onStart, onEnd) => {
                 if (!window.speechSynthesis) {
                     if (onEnd) onEnd();
@@ -7073,6 +7158,10 @@
                 }
                 const speechId = window.__current_speech_id;
                 window.speechSynthesis.cancel();
+                if (window.__voice_keepalive_timer) {
+                    clearInterval(window.__voice_keepalive_timer);
+                    window.__voice_keepalive_timer = null;
+                }
 
                 const pickBestVoice = () => {
                     const all = window.speechSynthesis.getVoices();
@@ -7101,17 +7190,83 @@
 
                 const doSpeak = () => {
                     if (window.__current_speech_id !== speechId) return;
-                    const utterance = new SpeechSynthesisUtterance(text);
-                    utterance.lang = 'pt-BR';
+                    const chunks = window._splitSpeechChunks(text, 180);
+                    if (chunks.length === 0) {
+                        if (onEnd) onEnd();
+                        return;
+                    }
+
                     const bestVoice = pickBestVoice();
-                    if (bestVoice) utterance.voice = bestVoice;
                     const savedRate = parseFloat(localStorage.getItem('voiceRate') || '0.95');
-                    utterance.rate = savedRate;
-                    utterance.pitch = 1.0;
-                    utterance.onstart = () => { if (onStart) onStart(); };
-                    utterance.onend = () => { if (onEnd) onEnd(); };
                     window.__voice_speaking_text = text;
-                    window.speechSynthesis.speak(utterance);
+                    let started = false;
+
+                    // Contorna o bug do Chrome/WebView que trava o speechSynthesis após ~15s contínuos
+                    window.__voice_keepalive_timer = setInterval(() => {
+                        if (window.__current_speech_id !== speechId || !window.speechSynthesis) {
+                            clearInterval(window.__voice_keepalive_timer);
+                            window.__voice_keepalive_timer = null;
+                            return;
+                        }
+                        if (window.speechSynthesis.speaking && !window.speechSynthesis.paused) {
+                            window.speechSynthesis.pause();
+                            window.speechSynthesis.resume();
+                        }
+                    }, 10000);
+
+                    const finishAll = () => {
+                        if (window.__voice_keepalive_timer) {
+                            clearInterval(window.__voice_keepalive_timer);
+                            window.__voice_keepalive_timer = null;
+                        }
+                        window.__current_utterance = null;
+                        if (window.__current_speech_id === speechId && onEnd) {
+                            onEnd();
+                        }
+                    };
+
+                    const speakNext = (idx) => {
+                        if (window.__current_speech_id !== speechId) {
+                            if (window.__voice_keepalive_timer) {
+                                clearInterval(window.__voice_keepalive_timer);
+                                window.__voice_keepalive_timer = null;
+                            }
+                            return;
+                        }
+                        if (idx >= chunks.length) {
+                            finishAll();
+                            return;
+                        }
+
+                        const utterance = new SpeechSynthesisUtterance(chunks[idx]);
+                        utterance.lang = 'pt-BR';
+                        if (bestVoice) utterance.voice = bestVoice;
+                        utterance.rate = savedRate;
+                        utterance.pitch = 1.0;
+
+                        // Mantém referência global para evitar coleta de lixo prematura no Chrome
+                        window.__current_utterance = utterance;
+
+                        utterance.onstart = () => {
+                            if (!started && window.__current_speech_id === speechId) {
+                                started = true;
+                                if (onStart) onStart();
+                            }
+                        };
+                        utterance.onend = () => {
+                            if (window.__current_speech_id !== speechId) return;
+                            speakNext(idx + 1);
+                        };
+                        utterance.onerror = (ev) => {
+                            if (window.__current_speech_id !== speechId || ev.error === 'canceled' || ev.error === 'interrupted') return;
+                            console.warn('[TTS Fallback] Erro no chunk, avançando:', ev.error);
+                            speakNext(idx + 1);
+                        };
+
+                        window.speechSynthesis.speak(utterance);
+                    };
+
+                    speakNext(0);
                 };
 
                 const voices = window.speechSynthesis.getVoices();

@@ -89,10 +89,15 @@ async function* streamAudioWithKey(key: string, safeText: string, selectedVoice:
     const encoder = new TextEncoder()
     let hasData = false
 
-    const timeoutId = setTimeout(() => {
-        try { ws.close() } catch(_) {}
-        queue.pushError(new Error("Timeout aguardando áudio do Gemini"))
-    }, 20000)
+    let timeoutId: ReturnType<typeof setTimeout> | undefined
+    const resetTimeout = () => {
+        if (timeoutId) clearTimeout(timeoutId)
+        timeoutId = setTimeout(() => {
+            try { ws.close() } catch(_) {}
+            queue.pushError(new Error("Timeout por inatividade aguardando áudio do Gemini"))
+        }, 20000)
+    }
+    resetTimeout()
 
     ws.onopen = () => {
         const setupMessage = {
@@ -141,6 +146,7 @@ async function* streamAudioWithKey(key: string, safeText: string, selectedVoice:
                 for (const part of modelTurn.parts) {
                     if (part.inlineData?.data) {
                         hasData = true
+                        resetTimeout()
                         queue.push(encoder.encode(part.inlineData.data + "\n"))
                     }
                 }
@@ -201,7 +207,7 @@ serve(async (req) => {
             })
         }
 
-        const safeText = text.slice(0, 4000)
+        const safeText = text.trim()
         const selectedVoice = voice || 'Puck'
 
         console.log(`[TTS Stream] Iniciando. Voz: ${selectedVoice}, Texto: ${safeText.substring(0, 30)}...`)
